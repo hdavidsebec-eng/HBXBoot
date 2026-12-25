@@ -1,0 +1,13 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = HBXBoot
+  FILE_GUID      = 8A7C34D1-5E92-4F10-A6B3-832C919DB712
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 0.1.0
+  ENTRY_POINT    = UefiMain
+[Sources]
+  Main.c
+[Packages]
+  MdePkg/MdePkg.dec
+[LibraryClasses]
+  UefiApplicationEntryPoint
