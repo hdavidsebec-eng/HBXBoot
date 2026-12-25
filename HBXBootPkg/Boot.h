@@ -13,6 +13,7 @@ typedef struct {
 
 EFI_STATUS BootDetect(
     EFI_SYSTEM_TABLE *ST,
+    EFI_HANDLE ImageHandle,
     HBX_BOOT_ENTRY *Entries,
     UINTN Capacity,
     UINTN *Count

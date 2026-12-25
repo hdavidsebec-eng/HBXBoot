@@ -42,8 +42,73 @@ static EFI_STATUS ReadVariable(
     return Status;
 }
 
+static BOOLEAN IsOwnBootPath(
+    CONST EFI_DEVICE_PATH_PROTOCOL *SelfPath,
+    CONST UINT8 *Candidate,
+    UINTN CandidateSize
+)
+{
+    CONST UINT8 *Self = (CONST UINT8 *)SelfPath;
+    UINTN Total = 0;
+    UINTN Offset, Length, I;
+    BOOLEAN EndFound = FALSE;
+
+    if (Self == NULL || Candidate == NULL ||
+        CandidateSize < 4)
+        return FALSE;
+
+    while (Total + 4 <= 65536) {
+        Length = Self[Total + 2] |
+                 (Self[Total + 3] << 8);
+
+        if (Length < 4 || Length > 65536 - Total)
+            return FALSE;
+
+        if (Self[Total] == 0x7F) {
+            if (Self[Total + 1] != 0xFF ||
+                Length != 4)
+                return FALSE;
+
+            Total += Length;
+            EndFound = TRUE;
+            break;
+        }
+
+        Total += Length;
+    }
+
+    if (!EndFound)
+        return FALSE;
+
+    Offset = 0;
+
+    while (Offset < Total) {
+        if ((Offset == 0 ||
+             (Self[Offset] == 4 &&
+              Self[Offset + 1] == 1 &&
+              Candidate[0] == 4 &&
+              Candidate[1] == 1)) &&
+            Total - Offset == CandidateSize)
+        {
+            for (I = 0; I < CandidateSize; I++) {
+                if (Self[Offset + I] != Candidate[I])
+                    break;
+            }
+
+            if (I == CandidateSize)
+                return TRUE;
+        }
+
+        Offset += Self[Offset + 2] |
+                  (Self[Offset + 3] << 8);
+    }
+
+    return FALSE;
+}
+
 EFI_STATUS BootDetect(
     EFI_SYSTEM_TABLE *ST,
+    EFI_HANDLE ImageHandle,
     HBX_BOOT_ENTRY *Entries,
     UINTN Capacity,
     UINTN *Count
@@ -52,11 +117,39 @@ EFI_STATUS BootDetect(
     EFI_STATUS Status;
     UINT16 *Order;
     UINTN OrderSize, I, J, Size, End;
+    UINTN PathSize, Offset;
     UINT8 *Data;
+
+    UINT16 Current = 0;
+    UINTN CurrentSize = sizeof(Current);
+    BOOLEAN HasCurrent;
+
+    EFI_DEVICE_PATH_PROTOCOL *SelfPath = NULL;
+
     CHAR16 Name[9];
     CONST CHAR16 Hex[] = L"0123456789ABCDEF";
 
     *Count = 0;
+
+    Status = ST->RuntimeServices->GetVariable(
+        L"BootCurrent",
+        &gEfiGlobalVariableGuid,
+        NULL,
+        &CurrentSize,
+        &Current
+    );
+
+    HasCurrent = !EFI_ERROR(Status) &&
+                 CurrentSize == sizeof(Current);
+
+    Status = ST->BootServices->HandleProtocol(
+        ImageHandle,
+        &gEfiLoadedImageDevicePathProtocolGuid,
+        (VOID **)&SelfPath
+    );
+
+    if (EFI_ERROR(Status))
+        SelfPath = NULL;
 
     Status = ReadVariable(
         ST, L"BootOrder",
@@ -71,6 +164,10 @@ EFI_STATUS BootDetect(
          && *Count < Capacity;
          I++)
     {
+        // Hide the current boot entry.
+        if (HasCurrent && Order[I] == Current)
+            continue;
+
         Name[0] = L'B';
         Name[1] = L'o';
         Name[2] = L'o';
@@ -89,7 +186,6 @@ EFI_STATUS BootDetect(
         if (EFI_ERROR(Status) || Data == NULL)
             continue;
 
-        // Only active, visible boot options.
         if (Size >= 8 &&
             (Data[0] & 1) &&
             !(Data[0] & 8) &&
@@ -102,6 +198,25 @@ EFI_STATUS BootDetect(
                 End += 2;
 
             if (End + 1 < Size && End > 6) {
+
+                PathSize = Data[4] |
+                          (Data[5] << 8);
+
+                Offset = End + 2;
+
+                // Hide aliases pointing to HBXBoot.
+                if (PathSize >= 4 &&
+                    PathSize <= Size - Offset &&
+                    IsOwnBootPath(
+                        SelfPath,
+                        Data + Offset,
+                        PathSize
+                    ))
+                {
+                    ST->BootServices->FreePool(Data);
+                    continue;
+                }
+
                 Entries[*Count].Number = Order[I];
 
                 J = 0;
@@ -129,6 +244,45 @@ EFI_STATUS BootDetect(
 
     return EFI_SUCCESS;
 }
+
+static BOOLEAN SameFilePath(
+    CONST EFI_DEVICE_PATH_PROTOCOL *A,
+    CONST EFI_DEVICE_PATH_PROTOCOL *B
+)
+{
+    CONST UINT8 *PA = (CONST UINT8 *)A;
+    CONST UINT8 *PB = (CONST UINT8 *)B;
+    UINTN Length, I;
+    UINTN Remaining = 65536;
+
+    if (PA == NULL || PB == NULL)
+        return FALSE;
+
+    while (Remaining >= 4) {
+
+        Length = PA[2] | (PA[3] << 8);
+
+        if (Length < 4 ||
+            Length > Remaining ||
+            Length != (UINTN)(PB[2] | (PB[3] << 8)))
+            return FALSE;
+
+        for (I = 0; I < Length; I++) {
+            if (PA[I] != PB[I])
+                return FALSE;
+        }
+
+        if (PA[0] == 0x7F && PA[1] == 0xFF)
+            return Length == 4;
+
+        PA += Length;
+        PB += Length;
+        Remaining -= Length;
+    }
+
+    return FALSE;
+}
+
 EFI_STATUS BootLaunch(
     EFI_SYSTEM_TABLE *ST,
     EFI_HANDLE ParentHandle,
@@ -160,6 +314,7 @@ EFI_STATUS BootLaunch(
 
     EFI_DEVICE_PATH_PROTOCOL *Path = NULL;
     EFI_LOADED_IMAGE_PROTOCOL *Loaded;
+    EFI_LOADED_IMAGE_PROTOCOL *ParentLoaded;
 
     // Prevent launching the current boot entry.
     Status = ST->RuntimeServices->GetVariable(
@@ -273,7 +428,21 @@ EFI_STATUS BootLaunch(
 
     if (EFI_ERROR(Status))
         goto Cleanup;
+Status = ST->BootServices->HandleProtocol(
+    ParentHandle,
+    &gEfiLoadedImageProtocolGuid,
+    (VOID **)&ParentLoaded
+);
 
+if (EFI_ERROR(Status))
+    goto Cleanup;
+
+if (ParentLoaded->DeviceHandle == Loaded->DeviceHandle &&
+    SameFilePath(ParentLoaded->FilePath, Loaded->FilePath))
+{
+    Status = EFI_ALREADY_STARTED;
+    goto Cleanup;
+}
     Offset += PathSize;
 
     if (Size - Offset > 0xFFFFFFFFU) {

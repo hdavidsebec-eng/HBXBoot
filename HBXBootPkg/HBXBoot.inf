@@ -20,5 +20,6 @@
 [Protocols]
   gEfiGraphicsOutputProtocolGuid
   gEfiLoadedImageProtocolGuid
+  gEfiLoadedImageDevicePathProtocolGuid
 [Guids]
   gEfiGlobalVariableGuid

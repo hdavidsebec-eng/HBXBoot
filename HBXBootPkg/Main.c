@@ -4,7 +4,7 @@
 
 static HBX_BOOT_ENTRY Entries[HBX_MAX_ENTRIES];
 
-EFI_STATUS EFIAPI UefiMain(
+static EFI_STATUS RunMenu(
     EFI_HANDLE ImageHandle,
     EFI_SYSTEM_TABLE *ST
 )
@@ -18,8 +18,8 @@ EFI_STATUS EFIAPI UefiMain(
     (VOID)ImageHandle;
 
     Status = BootDetect(
-        ST, Entries, HBX_MAX_ENTRIES, &Count
-    );
+    ST, ImageHandle, Entries, HBX_MAX_ENTRIES, &Count
+);
 
     if (EFI_ERROR(Status))
         Count = 0;
@@ -119,4 +119,56 @@ EFI_STATUS EFIAPI UefiMain(
     }
 
     return EFI_SUCCESS;
+}
+static EFI_GUID HbxGuardGuid = {
+    0x7a216e93,
+    0x4c68,
+    0x4f92,
+    {0x8a, 0x51, 0x3b, 0x9e,
+     0x24, 0x70, 0xd1, 0x65}
+};
+
+static UINT8 GuardMarker = 1;
+
+EFI_STATUS EFIAPI UefiMain(
+    EFI_HANDLE ImageHandle,
+    EFI_SYSTEM_TABLE *ST
+)
+{
+    EFI_STATUS Status, Cleanup;
+    EFI_HANDLE GuardHandle = NULL;
+    VOID *Existing = NULL;
+
+    Status = ST->BootServices->LocateProtocol(
+        &HbxGuardGuid,
+        NULL,
+        &Existing
+    );
+
+    // Prevent a second HBXBoot instance.
+    if (!EFI_ERROR(Status))
+        return EFI_ALREADY_STARTED;
+
+    if (Status != EFI_NOT_FOUND)
+        return Status;
+
+    Status = ST->BootServices->InstallProtocolInterface(
+        &GuardHandle,
+        &HbxGuardGuid,
+        EFI_NATIVE_INTERFACE,
+        &GuardMarker
+    );
+
+    if (EFI_ERROR(Status))
+        return Status;
+
+    Status = RunMenu(ImageHandle, ST);
+
+    Cleanup = ST->BootServices->UninstallProtocolInterface(
+        GuardHandle,
+        &HbxGuardGuid,
+        &GuardMarker
+    );
+
+    return EFI_ERROR(Status) ? Status : Cleanup;
 }
