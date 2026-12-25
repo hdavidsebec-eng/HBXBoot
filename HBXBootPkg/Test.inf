@@ -1,0 +1,16 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = HBXTest
+  FILE_GUID      = 914B71C2-6B22-479A-9D26-54E2AD835E17
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = UefiMain
+
+[Sources]
+  Test.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint

@@ -1,0 +1,22 @@
+#ifndef HBX_BOOT_H
+#define HBX_BOOT_H
+
+#include <Uefi.h>
+
+#define HBX_MAX_ENTRIES 64
+#define HBX_NAME_LENGTH 80
+
+typedef struct {
+    UINT16 Number;
+    CHAR16 Name[HBX_NAME_LENGTH];
+} HBX_BOOT_ENTRY;
+
+EFI_STATUS BootDetect(
+    EFI_SYSTEM_TABLE *ST,
+    HBX_BOOT_ENTRY *Entries,
+    UINTN Capacity,
+    UINTN *Count
+);
+EFI_STATUS BootLaunch(EFI_SYSTEM_TABLE *ST, EFI_HANDLE ParentHandle, UINT16 Number);
+
+#endif

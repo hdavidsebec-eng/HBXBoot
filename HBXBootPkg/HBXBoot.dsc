@@ -20,3 +20,4 @@
 
 [Components]
   HBXBootPkg/HBXBoot.inf
+  HBXBootPkg/Test.inf

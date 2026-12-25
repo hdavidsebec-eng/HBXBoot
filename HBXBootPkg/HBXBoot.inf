@@ -7,7 +7,18 @@
   ENTRY_POINT    = UefiMain
 [Sources]
   Main.c
+  Graphics.c
+  Graphics.h
+  Input.c
+  Input.h
+  Boot.h
+  Boot.c
 [Packages]
   MdePkg/MdePkg.dec
 [LibraryClasses]
   UefiApplicationEntryPoint
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid
+  gEfiLoadedImageProtocolGuid
+[Guids]
+  gEfiGlobalVariableGuid
