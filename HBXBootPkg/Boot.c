@@ -1,6 +1,303 @@
 #include "Boot.h"
 #include <Protocol/LoadedImage.h>
 #include <Guid/GlobalVariable.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Guid/FileInfo.h>
+#include <Library/BaseLib.h>
+#include <Protocol/DevicePath.h>
+#include <Library/DevicePathLib.h>
+#include <Library/BaseMemoryLib.h>
+typedef struct {
+    CONST CHAR16 *Name;
+    CHAR16 *Path;
+} HBX_KNOWN_LOADER;
+
+static CONST HBX_KNOWN_LOADER KnownLoaders[] = {
+    {
+        L"Windows Boot Manager",
+        L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
+    },
+    {
+        L"Ubuntu",
+        L"\\EFI\\ubuntu\\shimx64.efi"
+    },
+    {
+        L"Debian",
+        L"\\EFI\\debian\\grubx64.efi"
+    },
+    {
+        L"Fedora",
+        L"\\EFI\\fedora\\shimx64.efi"
+    },
+    {
+        L"Arch Linux",
+        L"\\EFI\\Arch\\grubx64.efi"
+    },
+    {
+        L"systemd-boot",
+        L"\\EFI\\systemd\\systemd-bootx64.efi"
+    }
+};
+
+static BOOLEAN FileExists(
+    EFI_FILE_PROTOCOL *Root,
+    CHAR16 *Path
+)
+{
+    EFI_STATUS Status;
+    EFI_FILE_PROTOCOL *File = NULL;
+
+    UINT64 Buffer[128];
+    UINTN Size = sizeof(Buffer);
+    EFI_FILE_INFO *Info;
+    BOOLEAN Valid = FALSE;
+
+    if (Root == NULL || Path == NULL)
+        return FALSE;
+
+    Status = Root->Open(
+        Root,
+        &File,
+        Path,
+        EFI_FILE_MODE_READ,
+        0
+    );
+
+    if (EFI_ERROR(Status))
+        return FALSE;
+
+    Status = File->GetInfo(
+        File,
+        &gEfiFileInfoGuid,
+        &Size,
+        Buffer
+    );
+
+    if (!EFI_ERROR(Status)) {
+
+        Info = (EFI_FILE_INFO *)Buffer;
+
+        if (!(Info->Attribute & EFI_FILE_DIRECTORY) &&
+            Info->FileSize > 0)
+        {
+            Valid = TRUE;
+        }
+    }
+
+    File->Close(File);
+
+    return Valid;
+}
+static BOOLEAN EntryExists(
+    HBX_BOOT_ENTRY *Entries,
+    UINTN Count,
+    EFI_HANDLE DeviceHandle,
+    CONST CHAR16 *Path
+)
+{
+    UINTN I;
+
+    for (I = 0; I < Count; I++) {
+
+        if (Entries[I].DeviceHandle != DeviceHandle)
+            continue;
+
+        if (StrCmp(Entries[I].Path, Path) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+static BOOLEAN ResolveBootPath(
+    EFI_SYSTEM_TABLE *ST,
+    UINT8 *Data,
+    UINTN PathSize,
+    EFI_HANDLE *DeviceHandle,
+    CHAR16 *FilePath
+)
+{
+    EFI_STATUS Status;
+    EFI_DEVICE_PATH_PROTOCOL *Path;
+    EFI_DEVICE_PATH_PROTOCOL *Remaining;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *FileSystem;
+    EFI_FILE_PROTOCOL *Root;
+    FILEPATH_DEVICE_PATH *FileNode;
+
+    UINTN Length;
+    UINTN Characters;
+    BOOLEAN Exists;
+
+    if (Data == NULL || PathSize < 4)
+        return FALSE;
+
+    *DeviceHandle = NULL;
+    FilePath[0] = L'\0';
+
+    Path = (EFI_DEVICE_PATH_PROTOCOL *)Data;
+
+    if (!IsDevicePathValid(Path, PathSize))
+        return FALSE;
+
+    Remaining = Path;
+
+    Status = ST->BootServices->LocateDevicePath(
+        &gEfiSimpleFileSystemProtocolGuid,
+        &Remaining,
+        DeviceHandle
+    );
+
+    if (EFI_ERROR(Status))
+        return FALSE;
+
+    if (DevicePathType(Remaining) != MEDIA_DEVICE_PATH ||
+        DevicePathSubType(Remaining) != MEDIA_FILEPATH_DP)
+        return FALSE;
+
+    FileNode = (FILEPATH_DEVICE_PATH *)Remaining;
+
+    Length = DevicePathNodeLength(Remaining);
+
+    if (Length < SIZE_OF_FILEPATH_DEVICE_PATH +
+                 sizeof(CHAR16))
+        return FALSE;
+
+    if ((Length - SIZE_OF_FILEPATH_DEVICE_PATH) %
+        sizeof(CHAR16) != 0)
+        return FALSE;
+
+    Characters =
+        (Length - SIZE_OF_FILEPATH_DEVICE_PATH) /
+        sizeof(CHAR16);
+
+    if (Characters < 2 ||
+        Characters > HBX_PATH_LENGTH)
+        return FALSE;
+
+    if (!IsDevicePathEnd(NextDevicePathNode(Remaining)))
+        return FALSE;
+
+    CopyMem(
+        FilePath,
+        FileNode->PathName,
+        Characters * sizeof(CHAR16)
+    );
+
+    if (FilePath[Characters - 1] != L'\0')
+        return FALSE;
+
+    if (StrLen(FilePath) != Characters - 1)
+        return FALSE;
+
+    Status = ST->BootServices->HandleProtocol(
+        *DeviceHandle,
+        &gEfiSimpleFileSystemProtocolGuid,
+        (VOID **)&FileSystem
+    );
+
+    if (EFI_ERROR(Status))
+        return FALSE;
+
+    Status = FileSystem->OpenVolume(
+        FileSystem,
+        &Root
+    );
+
+    if (EFI_ERROR(Status))
+        return FALSE;
+
+    Exists = FileExists(Root, FilePath);
+
+    Root->Close(Root);
+
+    return Exists;
+}
+static EFI_STATUS ScanVolumes(
+    EFI_SYSTEM_TABLE *ST,
+    HBX_BOOT_ENTRY *Entries,
+    UINTN Capacity,
+    UINTN *Count
+)
+{
+    EFI_STATUS Status;
+    EFI_HANDLE *Handles = NULL;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *FileSystem;
+    EFI_FILE_PROTOCOL *Root;
+
+    UINTN HandleCount = 0;
+    UINTN I, J;
+
+    Status = ST->BootServices->LocateHandleBuffer(
+        ByProtocol,
+        &gEfiSimpleFileSystemProtocolGuid,
+        NULL,
+        &HandleCount,
+        &Handles
+    );
+
+    if (EFI_ERROR(Status))
+        return Status;
+
+    for (I = 0; I < HandleCount && *Count < Capacity; I++) {
+
+        Status = ST->BootServices->HandleProtocol(
+            Handles[I],
+            &gEfiSimpleFileSystemProtocolGuid,
+            (VOID **)&FileSystem
+        );
+
+        if (EFI_ERROR(Status))
+            continue;
+
+        Status = FileSystem->OpenVolume(
+            FileSystem,
+            &Root
+        );
+
+        if (EFI_ERROR(Status))
+            continue;
+
+        for (J = 0;
+             J < ARRAY_SIZE(KnownLoaders) &&
+             *Count < Capacity;
+             J++)
+        {
+            if (!FileExists(Root, KnownLoaders[J].Path))
+                continue;
+
+            if (EntryExists(
+        Entries,
+        *Count,
+        Handles[I],
+        KnownLoaders[J].Path
+    ))
+    continue;
+
+            Entries[*Count].Number = 0;
+            Entries[*Count].DeviceHandle = Handles[I];
+            Entries[*Count].FromNvram = FALSE;
+
+            StrCpyS(
+                Entries[*Count].Name,
+                HBX_NAME_LENGTH,
+                KnownLoaders[J].Name
+            );
+
+            StrCpyS(
+                Entries[*Count].Path,
+                HBX_PATH_LENGTH,
+                KnownLoaders[J].Path
+            );
+
+            (*Count)++;
+        }
+
+        Root->Close(Root);
+    }
+
+    ST->BootServices->FreePool(Handles);
+
+    return EFI_SUCCESS;
+}
 
 static EFI_STATUS ReadVariable(
     EFI_SYSTEM_TABLE *ST,
@@ -119,6 +416,8 @@ EFI_STATUS BootDetect(
     UINTN OrderSize, I, J, Size, End;
     UINTN PathSize, Offset;
     UINT8 *Data;
+    EFI_HANDLE DeviceHandle;
+CHAR16 ResolvedPath[HBX_PATH_LENGTH];
 
     UINT16 Current = 0;
     UINTN CurrentSize = sizeof(Current);
@@ -180,11 +479,14 @@ EFI_STATUS BootDetect(
         Name[8] = 0;
 
         Status = ReadVariable(
-            ST, Name, (VOID **)&Data, &Size
-        );
+    ST, L"BootOrder",
+    (VOID **)&Order, &OrderSize
+);
 
-        if (EFI_ERROR(Status) || Data == NULL)
-            continue;
+if (EFI_ERROR(Status)) {
+    Order = NULL;
+    OrderSize = 0;
+}
 
         if (Size >= 8 &&
             (Data[0] & 1) &&
@@ -217,7 +519,45 @@ EFI_STATUS BootDetect(
                     continue;
                 }
 
-                Entries[*Count].Number = Order[I];
+               if (PathSize < 4 ||
+    PathSize > Size - Offset)
+{
+    ST->BootServices->FreePool(Data);
+    continue;
+}
+
+if (!ResolveBootPath(
+        ST,
+        Data + Offset,
+        PathSize,
+        &DeviceHandle,
+        ResolvedPath
+    ))
+{
+    ST->BootServices->FreePool(Data);
+    continue;
+}
+
+if (EntryExists(
+        Entries,
+        *Count,
+        DeviceHandle,
+        ResolvedPath
+    ))
+{
+    ST->BootServices->FreePool(Data);
+    continue;
+}
+
+Entries[*Count].Number = Order[I];
+Entries[*Count].FromNvram = TRUE;
+Entries[*Count].DeviceHandle = DeviceHandle;
+
+StrCpyS(
+    Entries[*Count].Path,
+    HBX_PATH_LENGTH,
+    ResolvedPath
+);
 
                 J = 0;
 
@@ -239,10 +579,20 @@ EFI_STATUS BootDetect(
         ST->BootServices->FreePool(Data);
     }
 
-    if (Order != NULL)
-        ST->BootServices->FreePool(Order);
+   if (Order != NULL)
+    ST->BootServices->FreePool(Order);
 
-    return EFI_SUCCESS;
+Status = ScanVolumes(
+    ST,
+    Entries,
+    Capacity,
+    Count
+);
+
+if (EFI_ERROR(Status) && *Count == 0)
+    return Status;
+
+return EFI_SUCCESS;
 }
 
 static BOOLEAN SameFilePath(
@@ -286,8 +636,8 @@ static BOOLEAN SameFilePath(
 EFI_STATUS BootLaunch(
     EFI_SYSTEM_TABLE *ST,
     EFI_HANDLE ParentHandle,
-    UINT16 Number
-)
+    HBX_BOOT_ENTRY *Entry
+);
 {
     EFI_STATUS Status;
     EFI_HANDLE Child = NULL;
@@ -473,4 +823,118 @@ Cleanup:
     ST->BootServices->FreePool(Data);
 
     return Status;
+}
+static EFI_STATUS BootLaunchFile(
+    EFI_SYSTEM_TABLE *ST,
+    EFI_HANDLE ParentHandle,
+    HBX_BOOT_ENTRY *Entry
+)
+{
+    EFI_STATUS Status;
+    EFI_HANDLE Child = NULL;
+    EFI_DEVICE_PATH_PROTOCOL *Path;
+    EFI_LOADED_IMAGE_PROTOCOL *Loaded;
+    EFI_LOADED_IMAGE_PROTOCOL *ParentLoaded;
+
+    if (Entry == NULL ||
+        Entry->DeviceHandle == NULL ||
+        Entry->Path[0] == L'\0')
+        return EFI_INVALID_PARAMETER;
+
+    // Build the complete device path.
+    Path = FileDevicePath(
+        Entry->DeviceHandle,
+        Entry->Path
+    );
+
+    if (Path == NULL)
+        return EFI_OUT_OF_RESOURCES;
+
+    // Load the EFI application.
+    Status = ST->BootServices->LoadImage(
+        FALSE,
+        ParentHandle,
+        Path,
+        NULL,
+        0,
+        &Child
+    );
+
+    if (EFI_ERROR(Status))
+        goto Cleanup;
+
+    // Obtain the loaded image.
+    Status = ST->BootServices->HandleProtocol(
+        Child,
+        &gEfiLoadedImageProtocolGuid,
+        (VOID **)&Loaded
+    );
+
+    if (EFI_ERROR(Status))
+        goto Cleanup;
+
+    // Obtain HBXBoot's own image.
+    Status = ST->BootServices->HandleProtocol(
+        ParentHandle,
+        &gEfiLoadedImageProtocolGuid,
+        (VOID **)&ParentLoaded
+    );
+
+    if (EFI_ERROR(Status))
+        goto Cleanup;
+
+    // Prevent recursive execution.
+    if (ParentLoaded->DeviceHandle ==
+        Loaded->DeviceHandle &&
+        SameFilePath(
+            ParentLoaded->FilePath,
+            Loaded->FilePath
+        ))
+    {
+        Status = EFI_ALREADY_STARTED;
+        goto Cleanup;
+    }
+
+    // Start the EFI application.
+    Status = ST->BootServices->StartImage(
+        Child,
+        NULL,
+        NULL
+    );
+
+    Child = NULL;
+
+Cleanup:
+
+    if (Child != NULL)
+        ST->BootServices->UnloadImage(Child);
+
+    ST->BootServices->FreePool(Path);
+
+    return Status;
+}
+EFI_STATUS BootLaunch(
+    EFI_SYSTEM_TABLE *ST,
+    EFI_HANDLE ParentHandle,
+    HBX_BOOT_ENTRY *Entry
+)
+{
+    if (ST == NULL ||
+        ParentHandle == NULL ||
+        Entry == NULL)
+        return EFI_INVALID_PARAMETER;
+
+    if (Entry->FromNvram) {
+        return BootLaunchNvram(
+            ST,
+            ParentHandle,
+            Entry->Number
+        );
+    }
+
+    return BootLaunchFile(
+        ST,
+        ParentHandle,
+        Entry
+    );
 }

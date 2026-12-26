@@ -93,11 +93,10 @@ static EFI_STATUS RunMenu(
             ST->ConOut->ClearScreen(ST->ConOut);
 
             Status = BootLaunch(
-                ST,
-                ImageHandle,
-                Entries[Selected].Number
-            );
-
+    ST,
+    ImageHandle,
+    &Entries[Selected]
+);
             if (EFI_ERROR(Status)) {
                 ST->ConOut->OutputString(
                     ST->ConOut,
